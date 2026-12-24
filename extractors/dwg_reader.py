@@ -28,9 +28,6 @@ def _find_dwg2dxf() -> Optional[str]:
 
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     candidates.append(os.path.join(here, "tools", "libredwg", "dwg2dxf.exe"))
-    candidates.append(
-        r"D:\Automation\000-Windows Tools\DrawingsRegisterBuilder\DrawingsRegisterBuilder\tools\libredwg\win64\dwg2dxf.exe"
-    )
 
     for path in candidates:
         if path and os.path.isfile(path):
@@ -107,7 +104,9 @@ def _run_dwg2dxf(dwg2dxf_exe: str, dwg_path: str, out_dxf: str, minimal: bool = 
     cmd = [dwg2dxf_exe]
     if minimal:
         cmd.append("-m")
-    cmd.extend(["-y", "-o", out_dxf, dwg_path])
+    # Convert to a temporary name so a crash or timeout never poisons the cache.
+    part = out_dxf + ".part.dxf"
+    cmd.extend(["-y", "-o", part, dwg_path])
 
     creationflags = 0
     if sys.platform == "win32":
@@ -121,12 +120,16 @@ def _run_dwg2dxf(dwg2dxf_exe: str, dwg_path: str, out_dxf: str, minimal: bool = 
             timeout=90,
             creationflags=creationflags,
         )
-        if os.path.isfile(out_dxf) and os.path.getsize(out_dxf) > 0:
+        if proc.returncode >= 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
+            os.replace(part, out_dxf)
             return True, ""
         err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="ignore").strip()
         return False, err or f"dwg2dxf exited with code {proc.returncode}"
     except Exception as exc:
         return False, str(exc)
+    finally:
+        if os.path.isfile(part):
+            os.remove(part)
 
 
 def load_cad_document(file_path: str) -> Tuple[Optional[ezdxf.document.Drawing], str, Optional[str]]:

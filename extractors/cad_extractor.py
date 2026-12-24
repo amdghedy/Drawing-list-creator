@@ -3,6 +3,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import ezdxf
+import ezdxf.bbox
 
 from extractors.dwg_reader import load_cad_document
 
@@ -101,70 +102,72 @@ class CADExtractor:
         self.block_attribs = []
         self.bbox = (0.0, 0.0, 100.0, 100.0)
 
-        def process_insert(entity: Any) -> None:
-            bname = getattr(entity.dxf, "name", "")
-            for attrib in getattr(entity, "attribs", []):
-                tag = getattr(attrib.dxf, "tag", "").upper().strip()
-                val = getattr(attrib.dxf, "text", "").strip()
-                if tag and val:
-                    self.block_attribs.append(
-                        {"block_name": bname, "tag": tag, "value": val}
-                    )
-
-        def process_text_entity(ent: Any) -> None:
-            layer = getattr(ent.dxf, "layer", "0")
+        def add_text(ent: Any) -> None:
             dxftype = ent.dxftype()
-            x, y = 0.0, 0.0
-            text = ""
-            if dxftype == "TEXT":
-                text = getattr(ent.dxf, "text", "").strip()
-                ins = getattr(ent.dxf, "insert", (0.0, 0.0, 0.0))
-                x, y = float(ins[0]), float(ins[1])
-            elif dxftype == "MTEXT":
-                raw_text = getattr(ent, "text", "") or ""
-                text = re.sub(r"\\P", " ", raw_text)
-                text = re.sub(r"\\[a-zA-Z0-9{}]+", "", text)
-                text = re.sub(r"[{}]", "", text).strip()
-                ins = getattr(ent.dxf, "insert", (0.0, 0.0, 0.0))
-                x, y = float(ins[0]), float(ins[1])
-
+            if dxftype == "MTEXT":
+                text = " ".join(ent.plain_text().split())
+                point = ent.dxf.insert
+            elif dxftype in ("TEXT", "ATTRIB"):
+                text = ent.plain_text().strip()
+                point = ent.get_placement()[1]
+            else:
+                return
             if text:
                 self.extracted_text_entities.append(
-                    {"text": text, "layer": layer, "x": x, "y": y}
+                    {"text": text, "layer": ent.dxf.layer,
+                     "x": float(point[0]), "y": float(point[1])}
                 )
 
-        if space in ("auto", "model"):
-            msp = self.doc.modelspace()
-            for ins in msp.query("INSERT"):
-                process_insert(ins)
-            for txt in msp.query("TEXT MTEXT"):
-                process_text_entity(txt)
-
-        if space in ("auto", "paper") or space.startswith("layout:"):
-            target_layout = space.split(":", 1)[1] if space.startswith("layout:") else None
-            for layout in self.doc.layouts:
-                if target_layout:
-                    if layout.name != target_layout:
+        def walk(entities: Any, depth: int = 0) -> None:
+            for ent in entities:
+                try:
+                    if ent.dxftype() != "INSERT":
+                        add_text(ent)
                         continue
-                elif space == "auto" and not layout.is_active_paperspace:
-                    continue
-                elif space == "paper" and layout.is_modelspace:
-                    continue
-                for ins in layout.query("INSERT"):
-                    process_insert(ins)
-                for txt in layout.query("TEXT MTEXT"):
-                    process_text_entity(txt)
+                    for attrib in ent.attribs:
+                        tag = attrib.dxf.tag.upper().strip()
+                        val = attrib.dxf.text.strip()
+                        if tag and val:
+                            self.block_attribs.append(
+                                {"block_name": ent.dxf.name, "tag": tag, "value": val}
+                            )
+                        if not attrib.is_invisible:
+                            add_text(attrib)
+                    # Title block text usually lives inside (nested) blocks.
+                    if depth < 8:
+                        walk(
+                            (v for v in ent.virtual_entities() if v.dxftype() != "ATTDEF"),
+                            depth + 1,
+                        )
+                except Exception as exc:  # one bad entity must not lose the sheet
+                    print(f"Skipped CAD entity: {exc}")
 
-        if self.extracted_text_entities:
-            xs = [e["x"] for e in self.extracted_text_entities]
-            ys = [e["y"] for e in self.extracted_text_entities]
-            min_x, max_x = min(xs), max(xs)
-            min_y, max_y = min(ys), max(ys)
-            if max_x == min_x:
-                max_x = min_x + 100.0
-            if max_y == min_y:
-                max_y = min_y + 100.0
-            self.bbox = (min_x, min_y, max_x, max_y)
+        layout = self.resolve_layout(space)
+        walk(layout)
+
+        # Grid percentages are relative to the drawn sheet, not only to its text.
+        extents = ezdxf.bbox.extents(layout, fast=True)
+        if extents.has_data:
+            min_x, min_y = extents.extmin.x, extents.extmin.y
+            max_x, max_y = extents.extmax.x, extents.extmax.y
+            self.bbox = (
+                min_x,
+                min_y,
+                max_x if max_x > min_x else min_x + 100.0,
+                max_y if max_y > min_y else min_y + 100.0,
+            )
+
+    def resolve_layout(self, space: str = "auto") -> Any:
+        """Return the single layout to read, so two coordinate systems never mix."""
+        if space.startswith("layout:"):
+            name = space.split(":", 1)[1]
+            if name in self.doc.layouts:
+                return self.doc.layouts.get(name)
+        if space in ("auto", "paper"):
+            sheet = self.doc.paperspace()
+            if space == "paper" or len(sheet.query("TEXT MTEXT INSERT")):
+                return sheet
+        return self.doc.modelspace()
 
     def extract_with_rules(self, rules_config: Dict[str, Any]) -> Dict[str, Any]:
         file_name = os.path.basename(self.file_path)

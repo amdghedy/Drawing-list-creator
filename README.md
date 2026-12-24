@@ -51,3 +51,14 @@ The build output is written to `dist/`. `build/` and `dist/` are excluded from t
 | `tools/libredwg/` | Bundled LibreDWG `dwg2dxf` executable and required DLLs. |
 | `CAD PDF Drawing Metadata Extractor Tool.spec` | PyInstaller build specification. |
 | `requirements.txt` | Python dependencies. |
+
+## Batch command line
+
+```powershell
+python cli.py "D:\Drawings" -r -o register.xlsx -o register.csv
+python cli.py "D:\Drawings" --compare register.csv -o new_register.csv
+python cli.py "D:\Drawings" --rename "{number}_{rev}_{title}"          # preview
+python cli.py "D:\Drawings" --rename "{number}_{rev}_{title}" --apply  # rename
+```
+
+Extraction uses the rules saved by the desktop app (`--config` selects another file). Requires Python 3.13.

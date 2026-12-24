@@ -57,11 +57,24 @@ class DrawingGraphicsView(QGraphicsView):
 
         self.doc_width = 1000.0
         self.doc_height = 700.0
+        self.y_up = False
         self.pixmap_item: Optional[QGraphicsPixmapItem] = None
         self.rect_item: Optional[QGraphicsRectItem] = None
         self._init_scene()
 
+    def _set_y_up(self, y_up: bool) -> None:
+        self.y_up = y_up
+        self.resetTransform()
+        if y_up:
+            self.scale(1, -1)
+
+    def _y_pct(self, scene_y: float) -> float:
+        sr = self.scene().sceneRect()
+        offset = sr.bottom() - scene_y if self.y_up else scene_y - sr.top()
+        return max(0.0, min(100.0, offset / (sr.height() or 1.0) * 100.0))
+
     def _init_scene(self) -> None:
+        self._set_y_up(False)
         self.scene().clear()
         self.scene().setSceneRect(0, 0, self.doc_width, self.doc_height)
 
@@ -84,6 +97,7 @@ class DrawingGraphicsView(QGraphicsView):
         self.update_box_graphics()
 
     def set_document_image(self, pixmap: QPixmap) -> None:
+        self._set_y_up(False)
         self.scene().clear()
         self.doc_width = float(pixmap.width())
         self.doc_height = float(pixmap.height())
@@ -98,65 +112,30 @@ class DrawingGraphicsView(QGraphicsView):
         self.update_box_graphics()
         self.fitInView(self.scene().sceneRect(), Qt.KeepAspectRatio)
 
-    def _resolve_cad_layout(self, doc: ezdxf.document.Drawing, space: str = "model"):
-        if space == "model":
-            return doc.modelspace()
-        if space.startswith("layout:"):
-            lname = space.split(":", 1)[1]
-            if lname in doc.layouts:
-                return doc.layouts.get(lname)
-        if space == "paper":
-            for layout in doc.layouts:
-                if layout.is_active_paperspace:
-                    return layout
-            for layout in doc.layouts:
-                if not layout.is_modelspace:
-                    return layout
-        return doc.modelspace()
-
-    def render_cad_document(self, doc: ezdxf.document.Drawing, space: str = "model") -> None:
+    def render_cad_document(self, extractor: CADExtractor, space: str = "model") -> None:
         self.scene().clear()
-        target_layout = self._resolve_cad_layout(doc, space)
+        self._set_y_up(True)
+        layout = extractor.resolve_layout(space)
         try:
-            ctx = RenderContext(doc)
             backend = PyQtBackend(self.scene())
-            Frontend(ctx, backend).draw_layout(target_layout, finalize=True)
-            rect = self.scene().itemsBoundingRect()
-            if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
-                self._render_cad_fallback(target_layout)
-                rect = self.scene().itemsBoundingRect()
-            if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
-                rect = QRectF(0, 0, 1000.0, 700.0)
-            self.doc_width = float(rect.width())
-            self.doc_height = float(rect.height())
-            self.scene().setSceneRect(rect)
-
-            pen = QPen(QColor("#0078D7"), max(rect.width(), rect.height()) * 0.003, Qt.SolidLine)
-            brush = QBrush(QColor(0, 120, 215, 70))
-            self.rect_item = self.scene().addRect(0, 0, 100, 100, pen, brush)
-            self.rect_item.setZValue(10)
-            self.update_box_graphics()
-            self.fitInView(self.scene().sceneRect(), Qt.KeepAspectRatio)
+            Frontend(RenderContext(extractor.doc), backend).draw_layout(layout, finalize=True)
         except Exception as exc:
             print(f"CAD rendering error: {exc}")
-            try:
-                self.scene().clear()
-                self._render_cad_fallback(target_layout)
-                rect = self.scene().itemsBoundingRect()
-                if not rect.isEmpty() and rect.width() > 0 and rect.height() > 0:
-                    self.doc_width = float(rect.width())
-                    self.doc_height = float(rect.height())
-                    self.scene().setSceneRect(rect)
-                    pen = QPen(QColor("#0078D7"), max(rect.width(), rect.height()) * 0.003, Qt.SolidLine)
-                    brush = QBrush(QColor(0, 120, 215, 70))
-                    self.rect_item = self.scene().addRect(0, 0, 100, 100, pen, brush)
-                    self.rect_item.setZValue(10)
-                    self.update_box_graphics()
-                    self.fitInView(self.scene().sceneRect(), Qt.KeepAspectRatio)
-                    return
-            except Exception:
-                pass
-            self._init_scene()
+            self.scene().clear()
+        if not self.scene().items():
+            self._render_cad_fallback(layout)
+
+        # Use the same bounds as extraction, so the box selects what will be read.
+        min_x, min_y, max_x, max_y = extractor.bbox
+        rect = QRectF(min_x, min_y, max_x - min_x, max_y - min_y)
+        self.doc_width, self.doc_height = rect.width(), rect.height()
+        self.scene().setSceneRect(rect)
+        pen = QPen(QColor("#0078D7"), 2, Qt.SolidLine)
+        pen.setCosmetic(True)
+        self.rect_item = self.scene().addRect(0, 0, 1, 1, pen, QBrush(QColor(0, 120, 215, 70)))
+        self.rect_item.setZValue(10)
+        self.update_box_graphics()
+        self.fitInView(rect, Qt.KeepAspectRatio)
 
     def _render_cad_fallback(self, msp) -> None:
         """Lightweight fallback vector renderer for complex DXFs."""
@@ -166,16 +145,16 @@ class DrawingGraphicsView(QGraphicsView):
             try:
                 if etype == "LINE":
                     s, e = ent.dxf.start, ent.dxf.end
-                    self.scene().addLine(float(s[0]), -float(s[1]), float(e[0]), -float(e[1]), line_pen)
+                    self.scene().addLine(float(s[0]), float(s[1]), float(e[0]), float(e[1]), line_pen)
                 elif etype == "LWPOLYLINE":
                     pts = list(ent.get_points("xy"))
                     for i in range(len(pts) - 1):
-                        self.scene().addLine(pts[i][0], -pts[i][1], pts[i + 1][0], -pts[i + 1][1], line_pen)
+                        self.scene().addLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], line_pen)
                     if ent.closed and len(pts) > 2:
-                        self.scene().addLine(pts[-1][0], -pts[-1][1], pts[0][0], -pts[0][1], line_pen)
+                        self.scene().addLine(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1], line_pen)
                 elif etype == "CIRCLE":
                     c, r = ent.dxf.center, float(ent.dxf.radius)
-                    self.scene().addEllipse(float(c[0]) - r, -float(c[1]) - r, 2 * r, 2 * r, line_pen)
+                    self.scene().addEllipse(float(c[0]) - r, float(c[1]) - r, 2 * r, 2 * r, line_pen)
             except Exception:
                 continue
 
@@ -191,7 +170,8 @@ class DrawingGraphicsView(QGraphicsView):
             return
         sr = self.scene().sceneRect()
         x = sr.left() + (self.x_min_pct / 100.0) * sr.width()
-        y = sr.top() + (self.y_min_pct / 100.0) * sr.height()
+        top_pct = 100.0 - self.y_max_pct if self.y_up else self.y_min_pct
+        y = sr.top() + (top_pct / 100.0) * sr.height()
         w = ((self.x_max_pct - self.x_min_pct) / 100.0) * sr.width()
         h = ((self.y_max_pct - self.y_min_pct) / 100.0) * sr.height()
         self.rect_item.setRect(x, y, max(0.0, w), max(0.0, h))
@@ -216,7 +196,7 @@ class DrawingGraphicsView(QGraphicsView):
             self.is_selecting = True
             self.select_start_pos = scene_pos
             px = max(0.0, min(100.0, ((scene_pos.x() - sr.left()) / (sr.width() or 1.0)) * 100.0))
-            py = max(0.0, min(100.0, ((scene_pos.y() - sr.top()) / (sr.height() or 1.0)) * 100.0))
+            py = self._y_pct(scene_pos.y())
             self.x_min_pct = self.x_max_pct = px
             self.y_min_pct = self.y_max_pct = py
             self.update_box_graphics()
@@ -239,9 +219,9 @@ class DrawingGraphicsView(QGraphicsView):
             curr = self.mapToScene(event.position().toPoint())
             sr = self.scene().sceneRect()
             x1 = max(0.0, min(100.0, ((self.select_start_pos.x() - sr.left()) / (sr.width() or 1.0)) * 100.0))
-            y1 = max(0.0, min(100.0, ((self.select_start_pos.y() - sr.top()) / (sr.height() or 1.0)) * 100.0))
+            y1 = self._y_pct(self.select_start_pos.y())
             x2 = max(0.0, min(100.0, ((curr.x() - sr.left()) / (sr.width() or 1.0)) * 100.0))
-            y2 = max(0.0, min(100.0, ((curr.y() - sr.top()) / (sr.height() or 1.0)) * 100.0))
+            y2 = self._y_pct(curr.y())
             self.x_min_pct, self.x_max_pct = min(x1, x2), max(x1, x2)
             self.y_min_pct, self.y_max_pct = min(y1, y2), max(y1, y2)
             self.update_box_graphics()
@@ -449,7 +429,7 @@ class VisualGridPickerDialog(QDialog):
                     self._populate_cad_spaces(doc)
                     selected_space = self.combo_cad_space.currentData() or "model"
                     self.sample_cad_extractor = CADExtractor(file_path, space=selected_space)
-                    self.view.render_cad_document(doc, space=selected_space)
+                    self.view.render_cad_document(self.sample_cad_extractor, space=selected_space)
                     self.lbl_sample_info.setText(
                         f"Loaded CAD ({engine}): {os.path.basename(file_path)}"
                     )
@@ -500,7 +480,7 @@ class VisualGridPickerDialog(QDialog):
             self.sample_cad_extractor._parse_entities(space=selected_space)
         else:
             self.sample_cad_extractor = CADExtractor(self.sample_cad_path, space=selected_space)
-        self.view.render_cad_document(self.sample_cad_doc, space=selected_space)
+        self.view.render_cad_document(self.sample_cad_extractor, space=selected_space)
         self._update_text_preview()
 
     def _zoom_in(self) -> None:
