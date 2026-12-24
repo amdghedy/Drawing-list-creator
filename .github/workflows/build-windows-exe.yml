@@ -1,0 +1,65 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag"
+        required: true
+        default: "v1.0.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: "x64"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build executable
+        run: pyinstaller "CAD PDF Drawing Metadata Extractor Tool.spec"
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "dist/CAD PDF Drawing Metadata Extractor Tool.exe"
+          if (-not (Test-Path $exe)) { throw "Expected executable was not built: $exe" }
+          Get-Item $exe | Format-List Name, Length, LastWriteTime
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CAD_PDF_Drawing_Metadata_Extractor_Tool
+          path: "dist/CAD PDF Drawing Metadata Extractor Tool.exe"
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $exe = "dist/CAD PDF Drawing Metadata Extractor Tool.exe"
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $exe --clobber
+          } else {
+            gh release create $env:TAG $exe --title "CAD & PDF Drawing Metadata Extractor $env:TAG" --notes "Windows x64 executable built from commit ${{ github.sha }} by GitHub Actions."
+          }
