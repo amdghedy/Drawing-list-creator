@@ -1,0 +1,17 @@
+# Python build artifacts
+build/
+dist/
+__pycache__/
+*/__pycache__/
+*/*/__pycache__/
+_extracted_pyc/
+*.pyo
+*.pdb
+
+# Local editor / environment files
+.venv/
+venv/
+.vscode/
+.idea/
+*.log
+*.tmp

@@ -1,0 +1,6 @@
+PySide6
+ezdxf
+pdfplumber
+pypdf
+pypdfium2
+openpyxl
